@@ -205,7 +205,7 @@ streamlit run src/model_monitoring.py    # abre la app
 - Los resultados se guardan en `artifacts/`, que no se versiona.
 - La app entrena el modelo al abrirse, así que no depende de los otros scripts.
 - Los notebooks se ejecutan desde `src/`. `Cargar_datos.ipynb` necesita el Excel original, que no está en el repositorio. No hace falta correrlo porque el CSV ya está incluido.
-- En Linux, `requirements.txt` no se instala tal como está: incluye `pywinpty`, que es para Windows. Hay que quitar esa línea y activar el entorno con `source venv/bin/activate`. En macOS no se probó.
+- En Linux o macOS el entorno se activa con `source venv/bin/activate`. `pywinpty` solo se instala en Windows. En macOS no se probó.
 
 ## Supuestos y decisiones sobre los datos
 
