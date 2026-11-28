@@ -32,13 +32,13 @@ import argparse
 
 import numpy as np
 import pandas as pd
-import streamlit as st          
+import streamlit as st
 from scipy.spatial.distance import jensenshannon
 from scipy.stats import chi2_contingency, ks_2samp
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import Pipeline
-from streamlit import runtime  
+from streamlit import runtime
 
 from ft_engineering import (
     DATA_PATH,
@@ -419,6 +419,40 @@ def main():
 # ---------------------------------------------------------------------------
 # Aplicación en Streamlit
 # ---------------------------------------------------------------------------
+STATUS_ICONS = {"estable": "🟢", "revisar": "🟡", "crítico": "🔴"}
+
+
+def worst_status(states):
+    """El estado más grave de una lista de estados."""
+    for status in ("crítico", "revisar"):
+        if status in set(states):
+            return status
+    return "estable"
+
+
+def show_traffic_light(drift_window, row):
+    """Semáforo de una ventana: estado general y conteo de variables."""
+    status = worst_status(drift_window["estado"])
+    banner = {"estable": st.success, "revisar": st.warning, "crítico": st.error}[status]
+    banner(
+        f"{STATUS_ICONS[status]} Estado de la ventana: **{status}** "
+        f"({row['filas']} créditos, del {row['desde']} al {row['hasta']})"
+    )
+
+    features = drift_window[drift_window["variable"] != SCORE_COLUMN]
+    labels = {"estable": "Estables", "revisar": "Por revisar", "crítico": "Críticas"}
+    columns = st.columns(4)
+    for column, (name, label) in zip(columns, labels.items()):
+        count = int((features["estado"] == name).sum())
+        column.metric(f"{STATUS_ICONS[name]} {label}", count)
+    columns[3].metric(
+        f"{STATUS_ICONS[row['estado_riesgo']]} PSI del riesgo", f"{row['psi_riesgo']:.3f}"
+    )
+    st.caption(
+        f"PSI: estable bajo {PSI_WARNING:.2f}; revisar desde {PSI_WARNING:.2f}; "
+        f"crítico desde {PSI_CRITICAL:.2f}."
+    )
+
 def render_app():
     st.set_page_config(page_title="Monitoreo del modelo", layout="wide")
     st.title("Monitoreo de data drift")
@@ -435,6 +469,11 @@ def render_app():
     col2.metric("Créditos actuales", f"{len(log) - n_reference:,}")
     col3.metric("Ventanas", len(summary))
 
+    # Selector de ventana: por defecto, la más reciente.
+    window = st.sidebar.selectbox("Ventana", summary["ventana"], index=len(summary) - 1)
+    row = summary.set_index("ventana").loc[window]
+    show_traffic_light(drift[drift["ventana"] == window], row)
+    
     st.subheader("Resumen por ventana")
     st.dataframe(summary, hide_index=True)
 
@@ -444,4 +483,3 @@ if __name__ == "__main__":
         render_app()
     else:  # lanzado con "python"
         main()
-        
