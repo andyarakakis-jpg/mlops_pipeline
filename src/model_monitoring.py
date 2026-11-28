@@ -426,6 +426,8 @@ def main():
 # Aplicación en Streamlit
 # ---------------------------------------------------------------------------
 STATUS_ICONS = {"estable": "🟢", "revisar": "🟡", "crítico": "🔴"}
+PSI_JUMP = PSI_WARNING  # subida entre dos ventanas seguidas que cuenta como salto brusco
+TREND_WINDOWS = 3  # ventanas seguidas subiendo para hablar de tendencia
 
 
 def worst_status(states):
@@ -551,6 +553,83 @@ def show_distribution(log, drift, window):
     st.caption("En las numéricas, cada tramo incluye su límite superior.")
 
 
+def trend_signals(drift, window):
+    """Saltos y tendencias del PSI de cada variable hasta la ventana elegida."""
+    psi = drift.pivot(index="ventana", columns="variable", values="psi").loc[:window]
+    change = psi.diff()
+    # La primera ventana no tiene cambio (NaN): con menos de tres ventanas no hay tendencia.
+    rising = (change.tail(TREND_WINDOWS - 1) > 0).all()
+    return pd.DataFrame(
+        {
+            "psi_anterior": psi.shift().iloc[-1],
+            "psi": psi.iloc[-1],
+            "cambio": change.iloc[-1],
+            "salto_brusco": change.iloc[-1] >= PSI_JUMP,
+            "tendencia_alza": rising & (psi.iloc[-1] >= PSI_WARNING),
+        }
+    )
+
+
+def show_evolution(drift, window):
+    """PSI por ventana de las variables elegidas y señales de cambio."""
+    variables = drift.groupby("variable")["psi"].max().sort_values(ascending=False).index
+    chosen = st.multiselect(
+        "Variables a graficar", variables, default=[*variables[:3], SCORE_COLUMN]
+    )
+    lines = (
+        alt.Chart(drift[drift["variable"].isin(chosen)])
+        .mark_line(point=True)
+        .encode(
+            x=alt.X("ventana:N", title=None, axis=alt.Axis(labelAngle=0)),
+            y=alt.Y("psi:Q", title="PSI"),
+            color=alt.Color(
+                "variable:N", title=None, legend=alt.Legend(orient="bottom", labelLimit=250)
+            ),
+            tooltip=["ventana", "variable", alt.Tooltip("psi:Q", format=".3f")],
+        )
+    )
+    thresholds = (
+        alt.Chart(pd.DataFrame({"psi": [PSI_WARNING, PSI_CRITICAL]}))
+        .mark_rule(color="gray", strokeDash=[6, 4])
+        .encode(y="psi:Q")
+    )
+    st.altair_chart(lines + thresholds, width="stretch")
+    st.caption(
+        f"Líneas punteadas: umbrales {PSI_WARNING:.2f} y {PSI_CRITICAL:.2f}. "
+        "Las ventanas no duran lo mismo: algunas juntan varios meses."
+    )
+
+    st.markdown(f"**Señales en la ventana {window}**")
+    if window == drift["ventana"].min():
+        st.info("Es la primera ventana: no hay una anterior con la que compararla.")
+        return
+
+    signals = trend_signals(drift, window)
+    flagged = signals[signals["salto_brusco"] | signals["tendencia_alza"]]
+    if flagged.empty:
+        st.info("Sin saltos bruscos ni tendencias al alza en esta ventana.")
+    else:
+        number = st.column_config.NumberColumn
+        checkbox = st.column_config.CheckboxColumn
+        st.dataframe(
+            flagged.sort_values("psi", ascending=False).reset_index(),
+            column_config={
+                "variable": "Variable",
+                "psi_anterior": number("PSI anterior", format="%.3f"),
+                "psi": number("PSI", format="%.3f"),
+                "cambio": number("Cambio", format="%+.3f"),
+                "salto_brusco": checkbox("Salto brusco"),
+                "tendencia_alza": checkbox("Tendencia al alza"),
+            },
+            hide_index=True,
+        )
+    st.caption(
+        f"Salto brusco: el PSI sube {PSI_JUMP:.2f} o más desde la ventana anterior. "
+        f"Tendencia al alza: sube en {TREND_WINDOWS} ventanas seguidas y llega a "
+        f"{PSI_WARNING:.2f} o más."
+    )
+
+
 def render_app():
     st.set_page_config(page_title="Monitoreo del modelo", layout="wide")
     st.title("Monitoreo de data drift")
@@ -572,8 +651,8 @@ def render_app():
     row = summary.set_index("ventana").loc[window]
     show_traffic_light(drift[drift["ventana"] == window], row)
 
-    tab_summary, tab_variables, tab_distributions = st.tabs(
-        ["Resumen", "Drift por variable", "Distribuciones"]
+    tab_summary, tab_variables, tab_distributions, tab_evolution = st.tabs(
+        ["Resumen", "Drift por variable", "Distribuciones", "Evolución"]
     )
     with tab_summary:
         st.subheader("Resumen por ventana")
@@ -584,6 +663,10 @@ def render_app():
     with tab_distributions:
         st.subheader(f"Referencia contra la ventana {window}")
         show_distribution(log, drift, window)
+    with tab_evolution:
+        st.subheader("Evolución del drift")
+        show_evolution(drift, window)
+
 
 if __name__ == "__main__":
     if runtime.exists():  # lanzado con "streamlit run"
