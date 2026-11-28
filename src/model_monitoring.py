@@ -32,11 +32,13 @@ import argparse
 
 import numpy as np
 import pandas as pd
+import streamlit as st          
 from scipy.spatial.distance import jensenshannon
 from scipy.stats import chi2_contingency, ks_2samp
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import Pipeline
+from streamlit import runtime  
 
 from ft_engineering import (
     DATA_PATH,
@@ -414,5 +416,32 @@ def main():
     print(f"\nTablas guardadas en: {OUTPUT_DIR}")
 
 
+# ---------------------------------------------------------------------------
+# Aplicación en Streamlit
+# ---------------------------------------------------------------------------
+def render_app():
+    st.set_page_config(page_title="Monitoreo del modelo", layout="wide")
+    st.title("Monitoreo de data drift")
+
+    # Streamlit repite el script en cada clic: la caché evita reentrenar cada vez.
+    load_results = st.cache_data(show_spinner="Entrenando el modelo y calculando el drift...")(
+        run_monitoring
+    )
+    log, drift, summary = load_results()
+
+    n_reference = int((log["conjunto"] == "referencia").sum())
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Créditos de referencia", f"{n_reference:,}")
+    col2.metric("Créditos actuales", f"{len(log) - n_reference:,}")
+    col3.metric("Ventanas", len(summary))
+
+    st.subheader("Resumen por ventana")
+    st.dataframe(summary, hide_index=True)
+
+
 if __name__ == "__main__":
-    main()
+    if runtime.exists():  # lanzado con "streamlit run"
+        render_app()
+    else:  # lanzado con "python"
+        main()
+        
