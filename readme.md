@@ -136,7 +136,7 @@ El AUC de la referencia es 0.68 [0.65, 0.71].
 
 ### Qué se movió
 
-- **`plazo_meses`** es crítico en las seis ventanas. Los créditos a 6 meses pasan de 28% a 44% y los de 12 meses de 28% a 11%. Su PSI global (0.29) depende de cómo se corten los tramos: con cada tramo incluyendo su límite inferior daría 0.11.
+- **`plazo_meses`** es crítico en las seis ventanas, pero no siempre por lo mismo. De julio a octubre de 2025 suben los créditos a 6 meses (de 28% en la referencia a entre 42% y 58%). En 2026 bajan a 22% y suben los de más de 12 meses (de 9% a 32%). Con todos los créditos actuales juntos, los de 6 meses pasan de 28% a 44% y los de 12 meses de 28% a 11%. Su PSI global (0.29) depende de cómo se corten los tramos: con cada tramo incluyendo su límite inferior daría 0.11.
 - **`total_otros_prestamos`** y **`promedio_ingresos_datacredito`** son críticos desde agosto de 2025. El segundo llega a un PSI de 0.84 en la última ventana, donde los nulos suben de 27% a 37%.
 - **`salario_cliente`** y **`capital_prestado`** pasan a crítico en la última ventana.
 - **El puntaje de riesgo** nunca llega a crítico (PSI de 0.075 a 0.188).
@@ -177,11 +177,11 @@ Cuánto ruido tienen, según simulaciones aparte con muestras de la propia refer
 
 El selector de la barra lateral cambia la ventana. Arriba de las pestañas está su semáforo y, si algo supera el umbral crítico, la barra lateral muestra un aviso con las variables.
 
-<!-- CAPTURA 1: pestaña Distribuciones con plazo_meses en la última ventana, con el semáforo y el aviso lateral visibles -->
+<img width="1300" height="547" alt="Distribución de plazo_meses en la última ventana" src="https://github.com/user-attachments/assets/8bb0af27-50ab-4cad-847b-33de1d699c0b" />
 
-<!-- CAPTURA 2: pestaña Evolución con el gráfico de PSI -->
+<img width="920" height="471" alt="Evolución del PSI por ventana" src="https://github.com/user-attachments/assets/b22bab5b-24e5-4cd1-811e-9e5078184d29" />
 
-<!-- CAPTURA 3: pestaña Alertas en la ventana 2025-11 a 2025-12 -->
+<img width="956" height="508" alt="Alertas de la ventana 2025-11 a 2025-12" src="https://github.com/user-attachments/assets/43afe027-4ecb-4cd6-9a3a-6377f523ae07" />
 
 ## Cómo ejecutarlo
 
