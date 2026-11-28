@@ -428,6 +428,7 @@ def main():
 STATUS_ICONS = {"estable": "🟢", "revisar": "🟡", "crítico": "🔴"}
 PSI_JUMP = PSI_WARNING  # subida entre dos ventanas seguidas que cuenta como salto brusco
 TREND_WINDOWS = 3  # ventanas seguidas subiendo para hablar de tendencia
+NULL_JUMP = 0.05  # aumento de nulos que obliga a revisar la fuente del dato
 
 
 def worst_status(states):
@@ -630,6 +631,117 @@ def show_evolution(drift, window):
     )
 
 
+def critical_streak(drift, window):
+    """Ventanas seguidas, hasta la elegida, que cada variable lleva en crítico."""
+    states = drift.pivot(index="ventana", columns="variable", values="estado").loc[:window]
+    # Desde la elegida hacia atrás: cumprod queda en 0 a partir de la primera no crítica.
+    return (states.iloc[::-1] == "crítico").astype(int).cumprod().sum()
+
+
+def variable_alerts(drift, window):
+    """Variables que requieren atención en la ventana, con motivo y sugerencia."""
+    current = drift[(drift["ventana"] == window) & (drift["variable"] != SCORE_COLUMN)]
+    streak = critical_streak(drift, window)
+    signals = trend_signals(drift, window)
+
+    rows = []
+    for row in current.sort_values("psi", ascending=False).to_dict("records"):
+        name = row["variable"]
+        critical = row["estado"] == "crítico"
+        jump = signals.loc[name, "salto_brusco"]
+        trend = signals.loc[name, "tendencia_alza"]
+        more_nulls = row["nulos_actual"] - row["nulos_referencia"] >= NULL_JUMP
+        if not (critical or jump or trend or more_nulls):
+            continue
+
+        reasons = []
+        if critical:
+            reasons.append(f"PSI crítico (ventanas seguidas: {streak[name]})")
+        if jump:
+            reasons.append("salto brusco")
+        if trend:
+            reasons.append("tendencia al alza")
+        if more_nulls:
+            reasons.append(f"nulos de {row['nulos_referencia']:.0%} a {row['nulos_actual']:.0%}")
+
+        # El orden importa: se sugiere según el motivo más urgente.
+        if more_nulls:
+            action = "Revisar la fuente del dato: faltan más valores que en la referencia."
+        elif streak[name] >= TREND_WINDOWS:
+            action = (
+                "Cambio sostenido: confirmar si cambió la política o la población; "
+                "si es así, incluir datos recientes al reentrenar."
+            )
+        elif critical or jump:
+            action = "Cambio reciente: verificar la captura del dato y las reglas de negocio."
+        else:
+            action = "Vigilar en la próxima ventana."
+        rows.append({"variable": name, "motivo": ", ".join(reasons), "sugerencia": action})
+    return pd.DataFrame(rows, columns=["variable", "motivo", "sugerencia"])
+
+
+def model_recommendation(row, reference_auc):
+    """Qué hacer con el modelo según el resumen de una ventana: (nivel, mensaje)."""
+    reasons = []
+    if row["estado_riesgo"] == "crítico":
+        reasons.append("el puntaje de riesgo cambió de forma crítica")
+    # Solo cuenta si hasta el extremo alto del intervalo queda bajo la referencia.
+    if row["auc_ic_alto"] < reference_auc:
+        reasons.append("el AUC cayó más de lo que explica su margen de error")
+
+    if reasons:
+        return "crítico", f"Evaluar el reentrenamiento: {' y '.join(reasons)}."
+    if row["variables_criticas"] > 0 or row["estado_riesgo"] == "revisar":
+        return "revisar", (
+            "Sin motivo claro para reentrenar: hay cambios en los datos, pero el puntaje "
+            "de riesgo no está en crítico y el AUC no muestra una caída clara."
+        )
+    return "estable", "Sin motivos para reentrenar: seguir monitoreando."
+
+
+def show_critical_message(drift_window):
+    """Aviso automático cuando algo supera el umbral crítico."""
+    critical = drift_window[drift_window["estado"] == "crítico"]
+    if not critical.empty:
+        names = ", ".join(critical.sort_values("psi", ascending=False)["variable"])
+        st.sidebar.error(
+            f"🚨 Sobre el umbral crítico (PSI desde {PSI_CRITICAL:.2f}): {names}. "
+            "Revisa la pestaña Alertas."
+        )
+
+
+def show_alerts(log, drift, summary, window):
+    """Recomendación sobre el modelo y sugerencias por variable."""
+    reference = log[log["conjunto"] == "referencia"]
+    reference_auc = roc_auc_score(reference[TARGET], 1 - reference[SCORE_COLUMN])
+    history = summary.set_index("ventana").loc[:window]
+    row = history.loc[window]
+
+    level, message = model_recommendation(row, reference_auc)
+    banner = {"estable": st.success, "revisar": st.warning, "crítico": st.error}[level]
+    banner(f"{STATUS_ICONS[level]} {message}")
+    st.caption(
+        f"AUC de la ventana: {row['auc']:.2f} (intervalo de {row['auc_ic_bajo']:.2f} a "
+        f"{row['auc_ic_alto']:.2f}; impagos: {row['impagos_observados']}). AUC de referencia: "
+        f"{reference_auc:.2f}. Los créditos recientes pueden no haber tenido tiempo de fallar."
+    )
+    # Una alerta anterior no debe desaparecer al mirar una ventana más nueva.
+    previous = [
+        name
+        for name, past in history.iloc[:-1].iterrows()
+        if model_recommendation(past, reference_auc)[0] == "crítico"
+    ]
+    if previous:
+        st.markdown(f"Ventanas anteriores que pidieron evaluarlo: **{', '.join(previous)}**.")
+
+    st.markdown("**Variables a revisar**")
+    alerts = variable_alerts(drift, window)
+    if alerts.empty:
+        st.info("Ninguna variable requiere revisión en esta ventana.")
+    else:
+        st.table(alerts.set_index("variable"))
+
+
 def render_app():
     st.set_page_config(page_title="Monitoreo del modelo", layout="wide")
     st.title("Monitoreo de data drift")
@@ -650,9 +762,10 @@ def render_app():
     window = st.sidebar.selectbox("Ventana", summary["ventana"], index=len(summary) - 1)
     row = summary.set_index("ventana").loc[window]
     show_traffic_light(drift[drift["ventana"] == window], row)
+    show_critical_message(drift[drift["ventana"] == window])
 
-    tab_summary, tab_variables, tab_distributions, tab_evolution = st.tabs(
-        ["Resumen", "Drift por variable", "Distribuciones", "Evolución"]
+    tab_summary, tab_variables, tab_distributions, tab_evolution, tab_alerts = st.tabs(
+        ["Resumen", "Drift por variable", "Distribuciones", "Evolución", "Alertas"]
     )
     with tab_summary:
         st.subheader("Resumen por ventana")
@@ -666,6 +779,9 @@ def render_app():
     with tab_evolution:
         st.subheader("Evolución del drift")
         show_evolution(drift, window)
+    with tab_alerts:
+        st.subheader(f"Alertas de la ventana {window}")
+        show_alerts(log, drift, summary, window)
 
 
 if __name__ == "__main__":
