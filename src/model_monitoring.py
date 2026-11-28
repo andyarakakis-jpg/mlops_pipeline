@@ -30,6 +30,7 @@ Uso:
 
 import argparse
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -181,6 +182,12 @@ def build_log(df, min_rows=MIN_WINDOW_ROWS):
 # ---------------------------------------------------------------------------
 # Métricas de drift
 # ---------------------------------------------------------------------------
+def decile_cuts(reference, n_bins=N_BINS):
+    """Cortes de los tramos: los deciles de la referencia, sin repetidos."""
+    quantiles = np.linspace(0, 1, n_bins + 1)[1:-1]
+    return np.unique(reference.dropna().quantile(quantiles, interpolation="lower"))
+
+
 def numeric_distribution(reference, current, n_bins=N_BINS):
     """Proporción de filas por tramo en la referencia y en la ventana.
 
@@ -188,8 +195,7 @@ def numeric_distribution(reference, current, n_bins=N_BINS):
     superior. Así, una variable casi siempre en 0 conserva un tramo para el 0 y
     otro para lo mayor que 0. Los nulos forman un tramo aparte.
     """
-    quantiles = np.linspace(0, 1, n_bins + 1)[1:-1]
-    cuts = np.unique(reference.dropna().quantile(quantiles, interpolation="lower"))
+    cuts = decile_cuts(reference, n_bins)
 
     def proportions(values):
         bins = np.searchsorted(cuts, values.dropna().to_numpy(dtype=float), side="left")
@@ -491,6 +497,60 @@ def show_drift_table(drift_window, psi_max):
     )
 
 
+def bin_labels(cuts):
+    """Nombres de los tramos de numeric_distribution, incluido el de nulos."""
+    decimals = 3 if 0 < cuts.max() < 1 else 0
+    edges = [f"{cut:,.{decimals}f}" for cut in cuts]
+    middle = [f"{low} a {high}" for low, high in zip(edges, edges[1:])]
+    return [f"hasta {edges[0]}", *middle, f"más de {edges[-1]}", "sin dato"]
+
+
+def distribution_table(reference, current, variable):
+    """Proporción de créditos por tramo o categoría, con los mismos cortes del PSI."""
+    if variable in CATEGORICAL_FEATURES:
+        counts = category_counts(reference[variable], current[variable])
+        return counts / counts.sum()
+
+    p, q = numeric_distribution(reference[variable], current[variable])
+    labels = bin_labels(decile_cuts(reference[variable]))
+    shares = pd.DataFrame({"referencia": p, "actual": q}, index=labels)
+    return shares[shares.sum(axis=1) > 0]  # quita los tramos vacíos
+
+
+def show_distribution(log, drift, window):
+    """Gráfico de la referencia contra la ventana elegida, para una variable."""
+    # Orden fijo (mayor PSI de todas las ventanas): la elección no se pierde al cambiar.
+    variables = drift.groupby("variable")["psi"].max().sort_values(ascending=False).index
+    variable = st.selectbox("Variable", variables)
+
+    metrics = drift[(drift["ventana"] == window) & (drift["variable"] == variable)].iloc[0]
+    st.markdown(
+        f"{STATUS_ICONS[metrics['estado']]} **{metrics['estado']}** · PSI {metrics['psi']:.3f}"
+    )
+
+    reference = log[log["conjunto"] == "referencia"]
+    shares = distribution_table(reference, log[log["ventana"] == window], variable)
+    data = (
+        shares.rename_axis("tramo")
+        .reset_index()
+        .melt(id_vars="tramo", var_name="grupo", value_name="proporcion")
+    )
+    groups = ["referencia", "actual"]
+    chart = (
+        alt.Chart(data)
+        .mark_bar()
+        .encode(
+            x=alt.X("tramo:N", sort=list(shares.index), title=None, axis=alt.Axis(labelLimit=200)),
+            xOffset=alt.XOffset("grupo:N", sort=groups),
+            y=alt.Y("proporcion:Q", axis=alt.Axis(format="%"), title="Créditos"),
+            color=alt.Color("grupo:N", sort=groups, title=None),
+            tooltip=["tramo", "grupo", alt.Tooltip("proporcion:Q", format=".1%")],
+        )
+    )
+    st.altair_chart(chart, width="stretch")
+    st.caption("En las numéricas, cada tramo incluye su límite superior.")
+
+
 def render_app():
     st.set_page_config(page_title="Monitoreo del modelo", layout="wide")
     st.title("Monitoreo de data drift")
@@ -512,14 +572,18 @@ def render_app():
     row = summary.set_index("ventana").loc[window]
     show_traffic_light(drift[drift["ventana"] == window], row)
 
-    tab_summary, tab_variables = st.tabs(["Resumen", "Drift por variable"])
+    tab_summary, tab_variables, tab_distributions = st.tabs(
+        ["Resumen", "Drift por variable", "Distribuciones"]
+    )
     with tab_summary:
         st.subheader("Resumen por ventana")
         st.dataframe(summary, hide_index=True)
     with tab_variables:
         st.subheader(f"Variables en la ventana {window}")
         show_drift_table(drift[drift["ventana"] == window], drift["psi"].max())
-
+    with tab_distributions:
+        st.subheader(f"Referencia contra la ventana {window}")
+        show_distribution(log, drift, window)
 
 if __name__ == "__main__":
     if runtime.exists():  # lanzado con "streamlit run"
