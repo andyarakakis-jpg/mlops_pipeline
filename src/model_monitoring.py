@@ -453,6 +453,44 @@ def show_traffic_light(drift_window, row):
         f"crítico desde {PSI_CRITICAL:.2f}."
     )
 
+
+def show_drift_table(drift_window, psi_max):
+    """Métricas de cada variable en una ventana, de mayor a menor PSI."""
+    table = drift_window.sort_values("psi", ascending=False).copy()
+    table["estado"] = table["estado"].map(STATUS_ICONS) + " " + table["estado"]
+
+    number = st.column_config.NumberColumn
+    column_config = {
+        "variable": "Variable",
+        "tipo": "Tipo",
+        "estado": "Estado",
+        "psi": st.column_config.ProgressColumn(
+            "PSI (barra de riesgo)", min_value=0.0, max_value=psi_max, format="%.3f"
+        ),
+        "js_divergence": number("Jensen-Shannon", format="%.3f"),
+        "ks_statistic": number("KS", format="%.3f"),
+        "ks_pvalue": number("KS p-valor", format="%.1e"),
+        "chi2_statistic": number("Chi²", format="%.1f"),
+        "chi2_pvalue": number("Chi² p-valor", format="%.1e"),
+        "mediana_referencia": number("Mediana ref."),
+        "mediana_actual": number("Mediana actual"),
+        "nulos_referencia": number("Nulos ref.", format="percent"),
+        "nulos_actual": number("Nulos actual", format="percent"),
+    }
+    st.dataframe(
+        table,
+        column_order=list(column_config),
+        column_config=column_config,
+        hide_index=True,
+        height="content",
+        placeholder="—",
+    )
+    st.caption(
+        "El estado sale del PSI. Una barra llena es el mayor PSI de todas las ventanas. "
+        "Con miles de filas, un p-valor pequeño no implica un cambio relevante."
+    )
+
+
 def render_app():
     st.set_page_config(page_title="Monitoreo del modelo", layout="wide")
     st.title("Monitoreo de data drift")
@@ -473,9 +511,14 @@ def render_app():
     window = st.sidebar.selectbox("Ventana", summary["ventana"], index=len(summary) - 1)
     row = summary.set_index("ventana").loc[window]
     show_traffic_light(drift[drift["ventana"] == window], row)
-    
-    st.subheader("Resumen por ventana")
-    st.dataframe(summary, hide_index=True)
+
+    tab_summary, tab_variables = st.tabs(["Resumen", "Drift por variable"])
+    with tab_summary:
+        st.subheader("Resumen por ventana")
+        st.dataframe(summary, hide_index=True)
+    with tab_variables:
+        st.subheader(f"Variables en la ventana {window}")
+        show_drift_table(drift[drift["ventana"] == window], drift["psi"].max())
 
 
 if __name__ == "__main__":
