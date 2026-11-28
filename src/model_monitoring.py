@@ -742,6 +742,46 @@ def show_alerts(log, drift, summary, window):
         st.table(alerts.set_index("variable"))
 
 
+def show_monitoring_log(log, drift, summary, window):
+    """Créditos de la ventana con su pronóstico, y descarga de las tres tablas."""
+    credits = log[log["ventana"] == window].sort_values(SCORE_COLUMN, ascending=False)
+    if st.checkbox("Solo los marcados como posible impago"):
+        credits = credits[credits["prediccion_pago"] == 0]
+
+    threshold = summary["umbral_riesgo"].iloc[0]
+    st.caption(
+        f"{len(credits):,} créditos, de mayor a menor riesgo. prediccion_pago es 0 "
+        f"(posible impago) cuando {SCORE_COLUMN} llega a {threshold:.3f}. "
+        f"{TARGET} es lo que se observó."
+    )
+    first = ["fecha_prestamo", SCORE_COLUMN, "prediccion_pago", TARGET]
+    st.dataframe(
+        credits,
+        column_order=[*first, *NUMERIC_FEATURES, *CATEGORICAL_FEATURES],
+        column_config={
+            "fecha_prestamo": st.column_config.DatetimeColumn(format="YYYY-MM-DD"),
+            SCORE_COLUMN: st.column_config.NumberColumn(format="%.3f"),
+        },
+        hide_index=True,
+        placeholder="—",
+    )
+
+    st.markdown("**Descargas** (completas, con todas las ventanas)")
+    downloads = [
+        ("Tabla de monitoreo", log, "monitoring_log.csv"),
+        ("Métricas de drift", drift, "drift_metrics.csv"),
+        ("Resumen por ventana", summary, "window_summary.csv"),
+    ]
+    for column, (label, table, file_name) in zip(st.columns(3), downloads):
+        column.download_button(
+            label,
+            data=table.to_csv(index=False).encode("utf-8"),
+            file_name=file_name,
+            mime="text/csv",
+            on_click="ignore",  # descargar no vuelve a ejecutar la app
+        )
+
+
 def render_app():
     st.set_page_config(page_title="Monitoreo del modelo", layout="wide")
     st.title("Monitoreo de data drift")
@@ -764,9 +804,17 @@ def render_app():
     show_traffic_light(drift[drift["ventana"] == window], row)
     show_critical_message(drift[drift["ventana"] == window])
 
-    tab_summary, tab_variables, tab_distributions, tab_evolution, tab_alerts = st.tabs(
-        ["Resumen", "Drift por variable", "Distribuciones", "Evolución", "Alertas"]
+    tab_summary, tab_variables, tab_distributions, tab_evolution, tab_alerts, tab_log = st.tabs(
+        [
+            "Resumen",
+            "Drift por variable",
+            "Distribuciones",
+            "Evolución",
+            "Alertas",
+            "Tabla de monitoreo",
+        ]
     )
+
     with tab_summary:
         st.subheader("Resumen por ventana")
         st.dataframe(summary, hide_index=True)
@@ -782,6 +830,9 @@ def render_app():
     with tab_alerts:
         st.subheader(f"Alertas de la ventana {window}")
         show_alerts(log, drift, summary, window)
+    with tab_log:
+        st.subheader(f"Créditos de la ventana {window}")
+        show_monitoring_log(log, drift, summary, window)
 
 
 if __name__ == "__main__":
