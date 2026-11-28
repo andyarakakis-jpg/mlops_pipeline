@@ -1,0 +1,418 @@
+"""Monitoreo de data drift (Avance 3).
+
+Compara los créditos recientes con una referencia histórica, ventana por
+ventana, y guarda tres tablas en artifacts/monitoring/:
+
+- monitoring_log.csv: cada crédito con sus datos y el pronóstico entregado.
+- drift_metrics.csv: una fila por ventana y variable, con las métricas de drift.
+- window_summary.csv: una fila por ventana, con el resumen y el desempeño observado.
+
+Decisiones:
+
+- Referencia: el 80% más antiguo (partición temporal de ft_engineering.py).
+  El resto simula los créditos que llegan después de desplegar el modelo.
+- El Random Forest elegido en el Avance 2 se vuelve a entrenar solo con la
+  referencia. best_model.joblib no sirve aquí: se entrenó con una partición
+  aleatoria y ya vio buena parte de los créditos recientes.
+- Los puntajes de la referencia son fuera de muestra (validación cruzada). Con
+  los puntajes de entrenamiento, el sobreajuste parecería drift.
+- Ventanas por mes calendario. Los meses con pocos créditos se juntan hasta
+  tener al menos 200, porque con pocas filas el PSI sale alto por puro azar.
+  Con pocos cientos de filas, un "revisar" aislado todavía puede ser ruido. En
+  muestras sin drift de 200 filas no apareció ningún "crítico".
+- El semáforo usa el PSI, que mide el tamaño del cambio. Los p-valores se
+  reportan, pero con miles de filas marcan como significativos cambios mínimos.
+
+Uso:
+    python src/model_monitoring.py
+    python src/model_monitoring.py --sample-size 200
+"""
+
+import argparse
+
+import numpy as np
+import pandas as pd
+from scipy.spatial.distance import jensenshannon
+from scipy.stats import chi2_contingency, ks_2samp
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.pipeline import Pipeline
+
+from ft_engineering import (
+    DATA_PATH,
+    INCOME_TREND_CODES,
+    RANDOM_STATE,
+    RARE_CREDIT_TYPE_TOL,
+    ROOT_DIR,
+    TARGET,
+    DataCleaner,
+    build_preprocessor,
+    load_data,
+    split_data,
+)
+from model_training_evaluation import (
+    N_SPLITS,
+    bootstrap_auc_interval,
+    choose_threshold,
+    get_models,
+)
+
+OUTPUT_DIR = ROOT_DIR / "artifacts" / "monitoring"
+MODEL_NAME = "Random Forest"
+
+MIN_WINDOW_ROWS = 200
+N_BINS = 10
+EPSILON = 1e-4  # reemplaza las proporciones en 0, porque el PSI usa un logaritmo
+
+# Cortes usuales del PSI. Son una convención de la industria, no una prueba.
+PSI_WARNING = 0.10
+PSI_CRITICAL = 0.25
+
+SCORE_COLUMN = "riesgo_impago"
+NUMERIC_FEATURES = [
+    "capital_prestado",
+    "plazo_meses",
+    "edad_cliente",
+    "salario_cliente",
+    "total_otros_prestamos",
+    "cuota_pactada",
+    "puntaje_datacredito",
+    "cant_creditosvigentes",
+    "huella_consulta",
+    "saldo_mora",
+    "saldo_total",
+    "saldo_principal",
+    "creditos_sectorFinanciero",
+    "creditos_sectorCooperativo",
+    "creditos_sectorReal",
+    "promedio_ingresos_datacredito",
+]
+CATEGORICAL_FEATURES = ["tipo_laboral", "tipo_credito", "tendencia_ingresos"]
+
+
+# ---------------------------------------------------------------------------
+# Tabla de monitoreo: datos + pronósticos
+# ---------------------------------------------------------------------------
+def prepare_features(df):
+    """Las variables que usa el modelo, en sus unidades originales.
+
+    Los valores imposibles pasan a nulo con la misma limpieza del modelo
+    (DataCleaner). Las categóricas conservan su texto.
+    """
+    features = DataCleaner().transform(df)[NUMERIC_FEATURES].copy()
+    features["tipo_laboral"] = df["tipo_laboral"]
+    features["tipo_credito"] = df["tipo_credito"].astype("int64").astype(str)
+
+    trend = df["tendencia_ingresos"]
+    valid = trend.isin(list(INCOME_TREND_CODES)) | trend.isna()
+    features["tendencia_ingresos"] = trend.where(valid, "inválido").fillna("sin dato")
+    return features
+
+
+def score_credits(X_ref, y_ref, X_cur):
+    """Entrena con la referencia y puntúa los dos grupos.
+
+    Devuelve el riesgo de impago (1 - probabilidad de pagar a tiempo) de la
+    referencia y de los créditos actuales, y el umbral de decisión. El umbral
+    se elige solo con la referencia.
+
+    Con los pesos de clase del modelo, el riesgo sirve para ordenar clientes,
+    pero no es una probabilidad calibrada.
+    """
+    pipeline = Pipeline(
+        [("preprocessor", build_preprocessor()), ("model", get_models(y_ref)[MODEL_NAME])]
+    )
+    folds = StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_STATE)
+    paid_ref = cross_val_predict(pipeline, X_ref, y_ref, cv=folds, method="predict_proba")[:, 1]
+    threshold = choose_threshold(y_ref, paid_ref)
+
+    pipeline.fit(X_ref, y_ref)
+    paid_cur = pipeline.predict_proba(X_cur)[:, 1]
+    return 1 - paid_ref, 1 - paid_cur, threshold
+
+
+def assign_windows(dates, min_rows=MIN_WINDOW_ROWS):
+    """Ventana de cada crédito: su mes, juntando meses hasta tener min_rows."""
+    months = dates.dt.to_period("M")
+
+    groups, pending, total = [], [], 0
+    for month, n_rows in months.value_counts().sort_index().items():
+        pending.append(month)
+        total += n_rows
+        if total >= min_rows:
+            groups.append(pending)
+            pending, total = [], 0
+    if pending:  # los últimos meses no alcanzan solos: se suman a la ventana anterior
+        if groups:
+            groups[-1].extend(pending)
+        else:
+            groups.append(pending)
+
+    labels = {}
+    for group in groups:
+        label = str(group[0]) if len(group) == 1 else f"{group[0]} a {group[-1]}"
+        labels.update({month: label for month in group})
+    return months.map(labels).astype(str)
+
+
+def build_log(df, min_rows=MIN_WINDOW_ROWS):
+    """Arma la tabla de monitoreo. Devuelve (tabla, umbral de riesgo)."""
+    X_ref, X_cur, y_ref, y_cur = split_data(df, mode="temporal")
+    risk_ref, risk_cur, threshold = score_credits(X_ref, y_ref, X_cur)
+
+    parts = []
+    for group, X, y, risk, window in (
+        ("referencia", X_ref, y_ref, risk_ref, "referencia"),
+        ("actual", X_cur, y_cur, risk_cur, assign_windows(X_cur["fecha_prestamo"], min_rows)),
+    ):
+        part = prepare_features(X)
+        part.insert(0, "fecha_prestamo", X["fecha_prestamo"])
+        part.insert(1, "conjunto", group)
+        part.insert(2, "ventana", window)
+        part[SCORE_COLUMN] = risk
+        part["prediccion_pago"] = np.where(risk >= threshold, 0, 1)  # como Pago_atiempo
+        part[TARGET] = y
+        parts.append(part)
+    return pd.concat(parts), threshold
+
+
+# ---------------------------------------------------------------------------
+# Métricas de drift
+# ---------------------------------------------------------------------------
+def numeric_distribution(reference, current, n_bins=N_BINS):
+    """Proporción de filas por tramo en la referencia y en la ventana.
+
+    Los cortes son los deciles de la referencia y cada tramo incluye su límite
+    superior. Así, una variable casi siempre en 0 conserva un tramo para el 0 y
+    otro para lo mayor que 0. Los nulos forman un tramo aparte.
+    """
+    quantiles = np.linspace(0, 1, n_bins + 1)[1:-1]
+    cuts = np.unique(reference.dropna().quantile(quantiles, interpolation="lower"))
+
+    def proportions(values):
+        bins = np.searchsorted(cuts, values.dropna().to_numpy(dtype=float), side="left")
+        counts = np.bincount(bins, minlength=len(cuts) + 1)
+        counts = np.append(counts, values.isna().sum())
+        return counts / len(values)
+
+    return proportions(reference), proportions(current)
+
+
+def category_counts(reference, current, rare_tol=RARE_CREDIT_TYPE_TOL):
+    """Conteos por categoría. Las poco frecuentes en la referencia van a "otros".
+
+    Una categoría que no existía en la referencia también cae en "otros".
+    """
+    shares = reference.value_counts(normalize=True)
+    frequent = shares[shares >= rare_tol].index
+    counts = {
+        name: values.where(values.isin(frequent), "otros").value_counts()
+        for name, values in (("referencia", reference), ("actual", current))
+    }
+    return pd.DataFrame(counts).fillna(0)
+
+
+def population_stability_index(p, q):
+    """PSI entre la distribución de referencia (p) y la actual (q)."""
+    p = np.clip(p, EPSILON, None)
+    q = np.clip(q, EPSILON, None)
+    return float(np.sum((q - p) * np.log(q / p)))
+
+
+def js_divergence(p, q):
+    """Divergencia de Jensen-Shannon en base 2: va de 0 (iguales) a 1."""
+    # scipy devuelve la distancia (raíz de la divergencia), por eso se eleva al cuadrado.
+    return float(np.nan_to_num(jensenshannon(p, q, base=2)) ** 2)
+
+
+def drift_status(psi):
+    """Semáforo según el PSI."""
+    if psi >= PSI_CRITICAL:
+        return "crítico"
+    if psi >= PSI_WARNING:
+        return "revisar"
+    return "estable"
+
+
+def compare_numeric(reference, current):
+    """PSI, Jensen-Shannon y Kolmogorov-Smirnov para una variable numérica."""
+    p, q = numeric_distribution(reference, current)
+    ks = ks_2samp(reference.dropna(), current.dropna())  # solo valores no nulos
+    psi = population_stability_index(p, q)
+    return {
+        "psi": psi,
+        "estado": drift_status(psi),
+        "js_divergence": js_divergence(p, q),
+        "ks_statistic": ks.statistic,
+        "ks_pvalue": ks.pvalue,
+        "mediana_referencia": reference.median(),
+        "mediana_actual": current.median(),
+        "nulos_referencia": reference.isna().mean(),
+        "nulos_actual": current.isna().mean(),
+    }
+
+
+def compare_categorical(reference, current):
+    """PSI, Jensen-Shannon y Chi-cuadrado para una variable categórica."""
+    counts = category_counts(reference, current)
+    shares = counts / counts.sum()
+    p, q = shares["referencia"].to_numpy(), shares["actual"].to_numpy()
+
+    statistic, pvalue = 0.0, 1.0  # con una sola categoría no hay nada que comparar
+    if len(counts) > 1:
+        test = chi2_contingency(counts.T)
+        statistic, pvalue = test.statistic, test.pvalue
+
+    psi = population_stability_index(p, q)
+    return {
+        "psi": psi,
+        "estado": drift_status(psi),
+        "js_divergence": js_divergence(p, q),
+        "chi2_statistic": statistic,
+        "chi2_pvalue": pvalue,
+        "nulos_referencia": reference.isna().mean(),
+        "nulos_actual": current.isna().mean(),
+    }
+
+
+def compare_window(reference, window):
+    """Una fila de métricas por variable (incluido el pronóstico)."""
+    variables = (
+        [(name, "numérica", compare_numeric) for name in NUMERIC_FEATURES]
+        + [(name, "categórica", compare_categorical) for name in CATEGORICAL_FEATURES]
+        + [(SCORE_COLUMN, "pronóstico", compare_numeric)]
+    )
+    return [
+        {"variable": name, "tipo": kind, **compare(reference[name], window[name])}
+        for name, kind, compare in variables
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Trabajo de monitoreo
+# ---------------------------------------------------------------------------
+def observed_performance(window):
+    """Desempeño con el pago ya observado.
+
+    Es orientativo: hay pocos impagos por ventana y los créditos recientes
+    pueden no haber tenido tiempo de fallar.
+    """
+    y = window[TARGET]
+    result = {
+        "impagos_observados": int((y == 0).sum()),
+        "tasa_impago_observada": (y == 0).mean(),
+        "auc": np.nan,
+        "auc_ic_bajo": np.nan,
+        "auc_ic_alto": np.nan,
+    }
+    if y.nunique() == 2:
+        paid = 1 - window[SCORE_COLUMN]
+        result["auc"] = roc_auc_score(y, paid)
+        result["auc_ic_bajo"], result["auc_ic_alto"] = bootstrap_auc_interval(y, paid)
+    return result
+
+
+def monitor_windows(log, sample_size=None):
+    """Compara cada ventana con la referencia. Devuelve (drift, resumen).
+
+    sample_size limita los créditos que se muestrean en cada ventana para las
+    métricas de drift. El desempeño se calcula con la ventana completa.
+    """
+    if sample_size is not None and sample_size < MIN_WINDOW_ROWS:
+        raise ValueError(f"sample_size debe ser al menos {MIN_WINDOW_ROWS}")
+
+    reference = log[log["conjunto"] == "referencia"]
+    current = log[log["conjunto"] == "actual"]
+
+    drift_rows, summary_rows = [], []
+    for name, window in current.groupby("ventana", sort=True):
+        sample = window
+        if sample_size is not None and sample_size < len(window):
+            sample = window.sample(n=sample_size, random_state=RANDOM_STATE)
+
+        rows = compare_window(reference, sample)
+        drift_rows += [{"ventana": name, "filas": len(sample), **row} for row in rows]
+
+        features = [row for row in rows if row["variable"] != SCORE_COLUMN]
+        score = next(row for row in rows if row["variable"] == SCORE_COLUMN)
+        summary_rows.append(
+            {
+                "ventana": name,
+                "desde": window["fecha_prestamo"].min().date(),
+                "hasta": window["fecha_prestamo"].max().date(),
+                "filas": len(window),
+                "filas_muestreadas": len(sample),
+                "variables_revisar": sum(r["estado"] == "revisar" for r in features),
+                "variables_criticas": sum(r["estado"] == "crítico" for r in features),
+                "psi_riesgo": score["psi"],
+                "estado_riesgo": score["estado"],
+                "riesgo_medio": window[SCORE_COLUMN].mean(),
+                "proporcion_marcada_impago": (window["prediccion_pago"] == 0).mean(),
+                **observed_performance(window),
+            }
+        )
+    return pd.DataFrame(drift_rows), pd.DataFrame(summary_rows)
+
+
+def run_monitoring(sample_size=None, path=DATA_PATH):
+    """Ejecuta el monitoreo completo. Devuelve (tabla de monitoreo, drift, resumen)."""
+    log, threshold = build_log(load_data(path))
+    drift, summary = monitor_windows(log, sample_size)
+    summary["umbral_riesgo"] = threshold
+    return log, drift, summary
+
+
+def save_results(log, drift, summary, output_dir=OUTPUT_DIR):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    log.to_csv(output_dir / "monitoring_log.csv", index=False)
+    drift.to_csv(output_dir / "drift_metrics.csv", index=False)
+    summary.to_csv(output_dir / "window_summary.csv", index=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Monitoreo de data drift.")
+    parser.add_argument(
+        "--sample-size",
+        type=int,
+        help=f"créditos a muestrear por ventana (mínimo {MIN_WINDOW_ROWS}); por defecto, todos",
+    )
+    args = parser.parse_args()
+    if args.sample_size is not None and args.sample_size < MIN_WINDOW_ROWS:
+        parser.error(f"--sample-size debe ser al menos {MIN_WINDOW_ROWS}")
+
+    log, drift, summary = run_monitoring(args.sample_size)
+    save_results(log, drift, summary)
+    pd.set_option("display.width", 200, "display.max_columns", 30)
+
+    n_ref = int((log["conjunto"] == "referencia").sum())
+    print(f"Referencia: {n_ref} créditos | Actuales: {len(log) - n_ref}")
+    print(f"Umbral de riesgo de impago: {summary['umbral_riesgo'].iloc[0]:.3f}\n")
+
+    print("=== Resumen por ventana ===")
+    columns = [
+        "ventana",
+        "filas",
+        "variables_revisar",
+        "variables_criticas",
+        "psi_riesgo",
+        "proporcion_marcada_impago",
+        "impagos_observados",
+        "auc",
+    ]
+    print(summary[columns].to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+
+    print("\n=== PSI de las variables que salen de 'estable' en alguna ventana ===")
+    alerted = drift.loc[drift["estado"] != "estable", "variable"].unique()
+    if len(alerted) == 0:
+        print("Ninguna.")
+    else:
+        table = drift[drift["variable"].isin(alerted)].pivot(
+            index="variable", columns="ventana", values="psi"
+        )
+        print(table.to_string(float_format=lambda v: f"{v:.3f}"))
+
+    print(f"\nTablas guardadas en: {OUTPUT_DIR}")
+
+
+if __name__ == "__main__":
+    main()
