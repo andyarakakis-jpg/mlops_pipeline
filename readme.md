@@ -1,13 +1,13 @@
 # Modelo de riesgo de crédito con enfoque MLOps
 
-Proyecto Integrador del Módulo 5 de Data Science (Henry). Parte de una base histórica de créditos y llega a un modelo versionado y monitoreado. Falta publicarlo como API.
+Proyecto Integrador del Módulo 5 de Data Science (Henry). Parte de una base histórica de créditos y llega a un modelo versionado, monitoreado y publicado como API en un contenedor.
 
 | Etapa | Estado |
 |---|---|
 | Repositorio y análisis exploratorio | Terminada |
 | Ingeniería de características y modelos | Terminada |
 | Monitoreo de data drift y app en Streamlit | Terminada |
-| API con FastAPI e imagen Docker | Pendiente |
+| API con FastAPI e imagen Docker | Terminada |
 
 ## Caso de negocio
 
@@ -183,6 +183,59 @@ El selector de la barra lateral cambia la ventana. Arriba de las pestañas está
 
 <img width="956" height="508" alt="Alertas de la ventana 2025-11 a 2025-12" src="https://github.com/user-attachments/assets/43afe027-4ecb-4cd6-9a3a-6377f523ae07" />
 
+## API con FastAPI y Docker
+
+`src/model_deploy.py` sirve el mejor modelo de `model_training_evaluation.py` con FastAPI. Recibe una solicitud de crédito con las columnas de `Base_de_datos.csv` y devuelve el puntaje de riesgo de impago. La limpieza y las transformaciones las hace el pipeline guardado, el mismo del entrenamiento, así que la API no repite esa lógica.
+
+| Endpoint | Para qué sirve |
+|---|---|
+| `GET /health` | Confirma que la API está arriba y con el modelo cargado |
+| `GET /model-info` | Modelo servido, umbral y AUC |
+| `POST /predict` | Puntaje de una solicitud |
+| `POST /predict/batch` | Puntaje de hasta 1,000 solicitudes, en el mismo orden |
+
+La documentación interactiva, con los campos y un ejemplo, queda en `/docs`.
+
+```bash
+curl -X POST http://localhost:8000/predict -H "Content-Type: application/json" -d '{
+  "tipo_credito": 4, "capital_prestado": 840000, "plazo_meses": 6, "edad_cliente": 60,
+  "tipo_laboral": "Empleado", "salario_cliente": 3000000, "total_otros_prestamos": 2000000,
+  "cuota_pactada": 124876, "puntaje_datacredito": 789, "cant_creditosvigentes": 3,
+  "huella_consulta": 1, "saldo_mora": 0, "saldo_total": 8673, "saldo_principal": 8673,
+  "creditos_sectorFinanciero": 0, "creditos_sectorCooperativo": 0, "creditos_sectorReal": 2,
+  "promedio_ingresos_datacredito": 939017, "tendencia_ingresos": "Creciente"
+}'
+```
+
+```json
+{"default_score": 0.067, "threshold": 0.337, "high_default_risk": false}
+```
+
+Las cifras de la respuesta están redondeadas. `default_score` es el puntaje de impago (`Pago_atiempo = 0`) y `high_default_risk` es verdadero si alcanza el umbral que eligió el entrenamiento. Como el modelo usa pesos de clase, el puntaje sirve para ordenar solicitudes, no como probabilidad real.
+
+### Qué acepta y qué rechaza
+
+- Los campos de ingresos, los saldos y `puntaje_datacredito` pueden ir en `null`. El pipeline los trata como en el entrenamiento.
+- Los valores imposibles que el entrenamiento convirtió en nulos, como una edad de 121 años, se aceptan y el pipeline los corrige.
+- Responde 422 si se envía `puntaje` (se excluyó del modelo por probable fuga), `fecha_prestamo` o `saldo_mora_codeudor` (el modelo no las usa), si falta un campo requerido, si `tipo_laboral` o `tendencia_ingresos` no son categorías válidas o si un monto es negativo.
+- En la base, 10,705 de las 10,763 filas pasan la validación. Las 58 restantes tienen un número dentro de `tendencia_ingresos`. El entrenamiento las trató como nulas; la API las rechaza en vez de adivinar la categoría.
+- En esas 10,705 filas, el puntaje de la API coincide con el del pipeline cargado directamente (diferencia máxima de 2e-16).
+
+### Imagen Docker
+
+El modelo no está en el repositorio, porque `artifacts/` no se versiona. La imagen lo entrena durante el build con los mismos scripts, así que el resultado depende solo de `requirements.txt` y `Base_de_datos.csv`.
+
+```bash
+docker build -t api-riesgo-credito .
+docker run -d -p 8000:8000 --name api-riesgo api-riesgo-credito
+curl http://localhost:8000/health
+```
+
+- El build tarda unos minutos. Instala todo `requirements.txt`, que incluye Jupyter y Streamlit, así que la imagen pesa más de lo necesario. Se prefirió una sola fuente de versiones a mantener una lista aparte.
+- El build imprime qué modelo ganó y con qué umbral (`docker build --progress=plain`). Si el ganador cambia, cambia el modelo servido. Los tres mejores están dentro del ruido, así que puede pasar.
+- El modelo servido se entrena con la partición aleatoria del 80%. El de la app de Streamlit usa solo la ventana de referencia.
+- La API corre sin permisos de administrador y el contenedor tiene un `HEALTHCHECK` sobre `/health`.
+
 ## Cómo ejecutarlo
 
 Probado en Windows con Python 3.14.4. Los comandos son para Git Bash.
@@ -200,10 +253,12 @@ python src/ft_engineering.py             # revisa la preparación de los datos
 python src/model_training_evaluation.py  # entrena y compara los modelos
 python src/model_monitoring.py           # calcula el drift
 streamlit run src/model_monitoring.py    # abre la app
+python src/model_deploy.py               # abre la API en http://127.0.0.1:8000/docs
 ```
 
 - Los resultados se guardan en `artifacts/`, que no se versiona.
 - La app entrena el modelo al abrirse, así que no depende de los otros scripts.
+- La API necesita que `model_training_evaluation.py` haya guardado el modelo en `artifacts/`. Si falta, no arranca y lo dice.
 - Los notebooks se ejecutan desde `src/`. `Cargar_datos.ipynb` necesita el Excel original, que no está en el repositorio. No hace falta correrlo porque el CSV ya está incluido.
 - En Linux o macOS el entorno se activa con `source venv/bin/activate`. `pywinpty` solo se instala en Windows. En macOS no se probó.
 
@@ -245,9 +300,13 @@ mlops_pipeline/
 │   └── model_monitoring.py
 ├── Base_de_datos.csv
 ├── requirements.txt
+├── Dockerfile
+├── .dockerignore
 ├── .gitignore
 └── readme.md
 ```
+
+Se agregaron `Dockerfile` y `.dockerignore` en la raíz. No hay carpetas nuevas.
 
 El trabajo pasa de `developer` a `certification` y de ahí a `main`, donde se etiqueta cada versión.
 
@@ -258,5 +317,6 @@ El trabajo pasa de `developer` a `certification` y de ahí a `main`, donde se et
 | v1.1.0 | Ingeniería de características |
 | v1.1.1 | Entrenamiento y evaluación de modelos |
 | v1.2.0 | Monitoreo de drift, app de Streamlit y documentación |
+| v1.3.0 | API con FastAPI e imagen Docker |
 
 **Autor:** Andy · [andyarakakis-jpg](https://github.com/andyarakakis-jpg)
