@@ -1,0 +1,19 @@
+# Lo que no debe entrar al contexto del build (el venv solo pesa cientos de MB).
+venv/
+.venv/
+*-venv/
+.git/
+.gitignore
+.env
+
+# El modelo se entrena dentro de la imagen; no se copia el local.
+artifacts/
+
+# No se usan en la imagen.
+**/__pycache__/
+*.pyc
+.ipynb_checkpoints/
+*.ipynb
+readme.md
+Dockerfile
+.dockerignore
