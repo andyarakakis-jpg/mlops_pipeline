@@ -22,6 +22,7 @@ Uso:
     python src/model_training_evaluation.py
 """
 
+import json
 from pathlib import Path
 
 import joblib
@@ -457,6 +458,18 @@ def main():
         [("preprocessor", data.preprocessor), ("model", results[best_name]["model"])]
     )
     joblib.dump(final_pipeline, OUTPUT_DIR / "best_model.joblib")
+
+    # La API (model_deploy.py) necesita saber qué modelo ganó y con qué umbral decidir.
+    # El umbral sale del entrenamiento, igual que la elección del modelo.
+    model_info = {
+        "model_name": best_name,
+        "threshold": float(summary.loc[best_name, "umbral"]),
+        "auc_cv": float(summary.loc[best_name, "auc_cv"]),
+        "auc_test": float(summary.loc[best_name, "auc_test"]),
+    }
+    (OUTPUT_DIR / "best_model_info.json").write_text(
+        json.dumps(model_info, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
 
     # 2. Con y sin `puntaje`
     data_score = build_datasets(include_score=True)
