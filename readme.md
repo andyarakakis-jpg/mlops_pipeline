@@ -259,7 +259,7 @@ python src/model_deploy.py               # abre la API en http://127.0.0.1:8000/
 - Los resultados se guardan en `artifacts/`, que no se versiona.
 - La app entrena el modelo al abrirse, así que no depende de los otros scripts.
 - La API necesita que `model_training_evaluation.py` haya guardado el modelo en `artifacts/`. Si falta, no arranca y lo dice.
-- Los notebooks se ejecutan desde `src/`. `Cargar_datos.ipynb` necesita el Excel original, que no está en el repositorio. No hace falta correrlo porque el CSV ya está incluido.
+- Los notebooks se ejecutan desde `src/`. `Cargar_datos.ipynb` convierte a CSV el Excel original, que no está en el repositorio. Sin el Excel, el notebook lee el CSV incluido y se salta la conversión, así que se puede ejecutar igual.
 - En Linux o macOS el entorno se activa con `source venv/bin/activate`. `pywinpty` solo se instala en Windows. En macOS no se probó.
 
 ## Supuestos y decisiones sobre los datos
@@ -318,5 +318,6 @@ El trabajo pasa de `developer` a `certification` y de ahí a `main`, donde se et
 | v1.1.1 | Entrenamiento y evaluación de modelos |
 | v1.2.0 | Monitoreo de drift, app de Streamlit y documentación |
 | v1.3.0 | API con FastAPI e imagen Docker |
+| v1.3.1 | `Cargar_datos.ipynb` se ejecuta también sin el Excel original |
 
 **Autor:** Andy · [andyarakakis-jpg](https://github.com/andyarakakis-jpg)
