@@ -1,0 +1,40 @@
+# Corre las pruebas con cobertura y manda el resultado a SonarCloud.
+# Se ejecuta en cada pull request y cuando algo llega a main.
+name: SonarCloud
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  sonarcloud:
+    name: Pruebas y análisis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0  # historial completo: SonarCloud lo usa para saber qué código es nuevo
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: Instalar dependencias
+        run: |
+          pip install -r requirements.txt
+          pip install pytest==9.1.1 pytest-cov==7.1.0
+
+      - name: Pruebas con cobertura
+        run: python -m pytest src --cov --cov-report=xml
+
+      - name: Análisis de SonarCloud
+        uses: SonarSource/sonarqube-scan-action@v8
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}

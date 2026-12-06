@@ -126,7 +126,7 @@ def get_models(y_train):
     # relativo de la clase 1 es menor que 1 (n_clase0 / n_clase1).
     xgb_weight = (y_train == 0).sum() / (y_train == 1).sum()
     return {
-        BASELINE_NAME: DummyClassifier(strategy="prior"),
+        BASELINE_NAME: DummyClassifier(strategy="prior", random_state=RANDOM_STATE),
         "Regresión logística": LogisticRegression(
             class_weight="balanced", max_iter=2000, random_state=RANDOM_STATE
         ),
@@ -428,7 +428,8 @@ def plot_with_without_score(comparison, path):
 # ---------------------------------------------------------------------------
 def main():
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
-    pd.set_option("display.width", 200, "display.max_columns", 30)
+    pd.set_option("display.width", 200)
+    pd.set_option("display.max_columns", 30)
 
     # 1. Comparación principal (sin puntaje, partición aleatoria estratificada)
     data = build_datasets(include_score=False)

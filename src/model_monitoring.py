@@ -390,7 +390,8 @@ def main():
 
     log, drift, summary = run_monitoring(args.sample_size)
     save_results(log, drift, summary)
-    pd.set_option("display.width", 200, "display.max_columns", 30)
+    pd.set_option("display.width", 200)
+    pd.set_option("display.max_columns", 30)
 
     n_ref = int((log["conjunto"] == "referencia").sum())
     print(f"Referencia: {n_ref} créditos | Actuales: {len(log) - n_ref}")
