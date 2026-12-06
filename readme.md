@@ -30,7 +30,7 @@ Una empresa financiera quiere anticipar si un crédito nuevo se pagará a tiempo
 
 ### Hallazgos del análisis exploratorio
 
-- Hay nulos en 7 columnas. Los más frecuentes están en los ingresos (27%). Los dos campos de ingresos faltan casi siempre juntos y más entre independientes (en `tendencia_ingresos`, 41.5% frente a 19.7% en empleados).
+- Hay nulos en 7 columnas. Los más frecuentes están en los ingresos (27%). Los dos campos de ingresos faltan casi siempre juntos y más entre independientes (en `tendencia_ingresos`, contando como faltantes los 58 valores inválidos, 41.5% frente a 19.7% en empleados).
 - Hay valores imposibles o con aspecto de código: 150 edades entre 121 y 123 años, salarios de hasta 22,000 millones (la mediana es 3 millones) y 58 números dentro de `tendencia_ingresos`.
 - Sin `puntaje`, ninguna variable numérica separa bien a quienes no pagan (AUC individual de 0.40 a 0.62).
 - `saldo_mora` es casi siempre 0, pero informa: en las 55 filas con mora paga a tiempo el 63.6%, frente al 95.5% del resto.
@@ -45,7 +45,7 @@ flowchart LR
     C --> D[Ingeniería de características]
     D --> E[Entrenamiento y evaluación]
     E --> F[Monitoreo y app]
-    E -.-> G[API y Docker: pendiente]
+    E --> G[API y Docker]
 ```
 
 | Archivo | Qué hace |
@@ -55,7 +55,7 @@ flowchart LR
 | `src/ft_engineering.py` | Limpieza, imputación, atributos derivados y codificación |
 | `src/model_training_evaluation.py` | Entrena, compara y elige el modelo |
 | `src/model_monitoring.py` | Calcula el data drift y muestra la app de Streamlit |
-| `src/model_deploy.py` | API del modelo (pendiente, todavía vacío) |
+| `src/model_deploy.py` | API del modelo con FastAPI, empaquetada en la imagen Docker |
 
 ### Ingeniería de características
 
@@ -236,9 +236,26 @@ curl http://localhost:8000/health
 - El modelo servido se entrena con la partición aleatoria del 80%. El de la app de Streamlit usa solo la ventana de referencia.
 - La API corre sin permisos de administrador y el contenedor tiene un `HEALTHCHECK` sobre `/health`.
 
+## Pruebas y calidad del código
+
+Hay 95 pruebas unitarias en `src/test_*.py`, una para cada script. Están junto al código porque la estructura de carpetas no cambia. Cubren la limpieza y la imputación de los datos, la partición, las métricas y el flujo de entrenamiento (con una muestra pequeña), el cálculo del drift con distribuciones fabricadas, la lógica de las alertas y que la app de Streamlit abra sin errores en cada ventana. Las pruebas de la API no dependen de `artifacts/`: entrenan un modelo pequeño con una muestra de `Base_de_datos.csv`.
+
+```bash
+pip install pytest pytest-cov
+python -m pytest src --cov
+```
+
+- Tardan menos de un minuto. `pytest` y `pytest-cov` no están en `requirements.txt` para no agrandar la imagen Docker.
+- La cobertura medida con `coverage.py` en Linux con Python 3.13 fue de 97% (líneas y ramas). Lo que queda sin cubrir son sobre todo algunas ramas de la interfaz de Streamlit y los bloques `if __name__ == "__main__"`. Los notebooks no tienen pruebas unitarias.
+- `.github/workflows/sonarcloud.yml` corre las pruebas y envía el informe de cobertura a SonarCloud en cada pull request y cada vez que algo llega a `main`. Las reglas de análisis están en `sonar-project.properties`. Los resultados están en el [panel de SonarCloud](https://sonarcloud.io/summary/overall?id=andyarakakis-jpg_mlops_pipeline&branch=main).
+- `.github/workflows/` es la única carpeta nueva del repositorio. GitHub la exige para ejecutar el análisis, y SonarCloud no lee la cobertura con su análisis automático.
+
+[![Quality gate](https://sonarcloud.io/api/project_badges/measure?project=andyarakakis-jpg_mlops_pipeline&metric=alert_status)](https://sonarcloud.io/summary/overall?id=andyarakakis-jpg_mlops_pipeline&branch=main)
+[![Cobertura](https://sonarcloud.io/api/project_badges/measure?project=andyarakakis-jpg_mlops_pipeline&metric=coverage)](https://sonarcloud.io/summary/overall?id=andyarakakis-jpg_mlops_pipeline&branch=main)
+
 ## Cómo ejecutarlo
 
-Probado en Windows con Python 3.14.4. Los comandos son para Git Bash.
+Probado en Windows con Python 3.14.4 y en Linux con Python 3.13 (clon limpio e imagen Docker). Los comandos son para Git Bash.
 
 ```bash
 git clone https://github.com/andyarakakis-jpg/mlops_pipeline.git
@@ -259,6 +276,7 @@ python src/model_deploy.py               # abre la API en http://127.0.0.1:8000/
 - Los resultados se guardan en `artifacts/`, que no se versiona.
 - La app entrena el modelo al abrirse, así que no depende de los otros scripts.
 - La API necesita que `model_training_evaluation.py` haya guardado el modelo en `artifacts/`. Si falta, no arranca y lo dice.
+- Las pruebas se ejecutan con `python -m pytest src` (ver la sección anterior).
 - Los notebooks se ejecutan desde `src/`. `Cargar_datos.ipynb` convierte a CSV el Excel original, que no está en el repositorio. Sin el Excel, el notebook lee el CSV incluido y se salta la conversión, así que se puede ejecutar igual.
 - En Linux o macOS el entorno se activa con `source venv/bin/activate`. `pywinpty` solo se instala en Windows. En macOS no se probó.
 
@@ -285,7 +303,7 @@ python src/model_deploy.py               # abre la API en http://127.0.0.1:8000/
 - Con pesos de clase, el puntaje de riesgo sirve para ordenar clientes, pero no es una probabilidad calibrada.
 - Hay pocos impagos por ventana y las etiquetas recientes pueden cambiar con el tiempo.
 - Las ventanas duran distinto, desde menos de un mes hasta cuatro.
-- El monitoreo usa un modelo entrenado solo con la referencia. El que se publique necesitará su propia referencia.
+- El monitoreo usa un Random Forest entrenado solo con la referencia. El que sirve la API se entrena con la partición aleatoria del 80%, así que no es el mismo modelo que se monitorea.
 
 ## Estructura, ramas y versiones
 
@@ -297,16 +315,20 @@ mlops_pipeline/
 │   ├── ft_engineering.py
 │   ├── model_training_evaluation.py
 │   ├── model_deploy.py
-│   └── model_monitoring.py
+│   ├── model_monitoring.py
+│   └── test_*.py            (4 archivos de pruebas)
+├── .github/workflows/sonarcloud.yml
 ├── Base_de_datos.csv
 ├── requirements.txt
 ├── Dockerfile
 ├── .dockerignore
+├── .coveragerc
+├── sonar-project.properties
 ├── .gitignore
 └── readme.md
 ```
 
-Se agregaron `Dockerfile` y `.dockerignore` en la raíz. No hay carpetas nuevas.
+Se agregaron en la raíz `Dockerfile`, `.dockerignore`, `.coveragerc` y `sonar-project.properties`, y las pruebas dentro de `src/`. La única carpeta nueva es `.github/workflows/`, que GitHub exige para el análisis de SonarCloud.
 
 El trabajo pasa de `developer` a `certification` y de ahí a `main`, donde se etiqueta cada versión.
 
@@ -319,5 +341,6 @@ El trabajo pasa de `developer` a `certification` y de ahí a `main`, donde se et
 | v1.2.0 | Monitoreo de drift, app de Streamlit y documentación |
 | v1.3.0 | API con FastAPI e imagen Docker |
 | v1.3.1 | `Cargar_datos.ipynb` se ejecuta también sin el Excel original |
+| v1.4.0 | Pruebas unitarias y análisis de calidad con SonarCloud |
 
 **Autor:** Andy · [andyarakakis-jpg](https://github.com/andyarakakis-jpg)
