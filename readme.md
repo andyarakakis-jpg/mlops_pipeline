@@ -238,15 +238,15 @@ curl http://localhost:8000/health
 
 ## Pruebas y calidad del código
 
-Hay 94 pruebas unitarias en `src/test_*.py`, una para cada script. Están junto al código porque la estructura de carpetas no cambia. Cubren la limpieza y la imputación de los datos, la partición, las métricas y el flujo de entrenamiento (con una muestra pequeña), el cálculo del drift con distribuciones fabricadas, la lógica de las alertas y que la app de Streamlit abra sin errores en cada ventana. Las pruebas de la API no dependen de `artifacts/`: entrenan un modelo pequeño con una muestra de `Base_de_datos.csv`.
+Hay 95 pruebas unitarias en `src/test_*.py`, una para cada script. Están junto al código porque la estructura de carpetas no cambia. Cubren la limpieza y la imputación de los datos, la partición, las métricas y el flujo de entrenamiento (con una muestra pequeña), el cálculo del drift con distribuciones fabricadas, la lógica de las alertas y que la app de Streamlit abra sin errores en cada ventana. Las pruebas de la API no dependen de `artifacts/`: entrenan un modelo pequeño con una muestra de `Base_de_datos.csv`.
 
 ```bash
 pip install pytest pytest-cov
 python -m pytest src --cov
 ```
 
-- Tardan unos 20 segundos. `pytest` y `pytest-cov` no están en `requirements.txt` para no agrandar la imagen Docker.
-- La cobertura medida con `coverage.py` en Linux con Python 3.13 fue de 93% (líneas y ramas). Lo que queda sin cubrir es sobre todo la función `main()` de `model_training_evaluation.py`, que tarda cerca de un minuto, y los bloques `if __name__ == "__main__"`. Los notebooks no tienen pruebas unitarias.
+- Tardan menos de un minuto. `pytest` y `pytest-cov` no están en `requirements.txt` para no agrandar la imagen Docker.
+- La cobertura medida con `coverage.py` en Linux con Python 3.13 fue de 97% (líneas y ramas). Lo que queda sin cubrir son sobre todo algunas ramas de la interfaz de Streamlit y los bloques `if __name__ == "__main__"`. Los notebooks no tienen pruebas unitarias.
 - `.github/workflows/sonarcloud.yml` corre las pruebas y envía el informe de cobertura a SonarCloud en cada pull request y cada vez que algo llega a `main`. Las reglas de análisis están en `sonar-project.properties`. Los resultados están en el [panel de SonarCloud](https://sonarcloud.io/summary/overall?id=andyarakakis-jpg_mlops_pipeline&branch=main).
 - `.github/workflows/` es la única carpeta nueva del repositorio. GitHub la exige para ejecutar el análisis, y SonarCloud no lee la cobertura con su análisis automático.
 

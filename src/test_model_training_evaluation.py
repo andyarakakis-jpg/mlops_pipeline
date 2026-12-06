@@ -7,6 +7,9 @@ para no repetir los ~1 minuto del script completo.
     python -m pytest src
 """
 
+import json
+
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -118,11 +121,16 @@ def test_get_models_weights_the_minority_class():
 # Flujo de entrenamiento con datos pequeños
 # ---------------------------------------------------------------------------
 @pytest.fixture(scope="module")
-def small_data(tmp_path_factory):
+def sample_csv(tmp_path_factory):
     df = pd.read_csv(ft.DATA_PATH).sample(2500, random_state=1)
     path = tmp_path_factory.mktemp("datos") / "muestra.csv"
     df.to_csv(path, index=False)
-    return ft.build_datasets(path=path)
+    return path
+
+
+@pytest.fixture(scope="module")
+def small_data(sample_csv):
+    return ft.build_datasets(path=sample_csv)
 
 
 @pytest.fixture(scope="module")
@@ -185,3 +193,41 @@ def test_plots_are_saved(tmp_path, small_data, evaluated):
     mt.plot_with_without_score(comparison, tmp_path / "puntaje.png")
     for name in ("roc.png", "metricas.png", "confusion.png", "puntaje.png"):
         assert_file_written(tmp_path / name)
+
+
+# ---------------------------------------------------------------------------
+# Programa principal
+# ---------------------------------------------------------------------------
+def test_main_saves_the_model_tables_and_figures(tmp_path, sample_csv, monkeypatch, capsys):
+    """Recorre main() completo con una muestra y dos modelos livianos (el real tarda ~1 minuto)."""
+    monkeypatch.setattr(mt, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(mt, "FIGURES_DIR", tmp_path / "figures")
+    monkeypatch.setattr(mt, "build_datasets", lambda **options: ft.build_datasets(path=sample_csv, **options))
+    monkeypatch.setattr(
+        mt,
+        "get_models",
+        lambda y_train: {
+            mt.BASELINE_NAME: DummyClassifier(strategy="prior"),
+            "Regresión logística": LogisticRegression(class_weight="balanced", max_iter=500, random_state=0),
+        },
+    )
+
+    mt.main()
+
+    printed = capsys.readouterr().out
+    assert "Mejor modelo por AUC de validación cruzada: Regresión logística" in printed
+    assert "Partición temporal" in printed
+
+    info = json.loads((tmp_path / "best_model_info.json").read_text(encoding="utf-8"))
+    assert info["model_name"] == "Regresión logística"
+    assert 0 < info["threshold"] < 1
+
+    for name in ("model_summary.csv", "model_summary.md", "score_comparison.csv", "temporal_split_comparison.csv"):
+        assert (tmp_path / name).stat().st_size > 0, name
+    figures = {path.name for path in (tmp_path / "figures").iterdir()}
+    assert figures == {"roc_pr_curves.png", "metric_comparison.png", "confusion_matrices.png", "with_without_score.png"}
+
+    # El pipeline guardado recibe solicitudes crudas y devuelve probabilidades.
+    pipeline = joblib.load(tmp_path / "best_model.joblib")
+    raw = pd.read_csv(sample_csv, parse_dates=["fecha_prestamo"]).drop(columns=[ft.TARGET]).head(5)
+    assert pipeline.predict_proba(raw).shape == (5, 2)
