@@ -20,11 +20,11 @@ RUN mkdir artifacts && chown -R appuser:appuser /app
 
 # Primero las dependencias: Docker reutiliza esta capa mientras requirements.txt no cambie.
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN pip install --only-binary=:all: -r requirements.txt
 
 # Solo lo que necesita la API: los datos y los tres scripts del flujo de modelos.
-COPY --chown=appuser:appuser Base_de_datos.csv ./
-COPY --chown=appuser:appuser src/ft_engineering.py src/model_training_evaluation.py src/model_deploy.py ./src/
+COPY Base_de_datos.csv ./
+COPY src/ft_engineering.py src/model_training_evaluation.py src/model_deploy.py ./src/
 
 USER appuser
 
