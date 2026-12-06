@@ -1,0 +1,8 @@
+[run]
+source = .
+branch = True
+relative_files = True
+omit =
+    src/test_*.py
+    venv/*
+    .venv/*
